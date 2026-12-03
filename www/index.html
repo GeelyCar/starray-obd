@@ -226,22 +226,32 @@ function mkRx(){let pend=null,tm=0,buf='';return{feed(t){buf+=t;if(pend&&buf.inc
  wait(to,go){buf='';return new Promise(res=>{pend=res;tm=setTimeout(()=>{if(pend){pend=null;res(buf||'TIMEOUT');buf=''}},to);go()})}}}
 function send(c,to=3000){const p=chain.then(async()=>{LOGS.push('> '+c);let r='';try{r=await T.raw(c,to)}catch(e){r='ERR '+(e.message||e)}LOGS.push('< '+r.replace(/[\r\n]+/g,' ').trim());if(LOGS.length>500)LOGS.splice(0,100);return r});chain=p.catch(()=>{});return p}
 
-const call=(BT,f,...a)=>new Promise((ok,no)=>BT[f](...a,ok,no));
-function perms(){return new Promise(res=>{const p=window.cordova&&cordova.plugins&&cordova.plugins.permissions;if(!p)return res();try{p.requestPermissions(['android.permission.BLUETOOTH_CONNECT','android.permission.BLUETOOTH_SCAN','android.permission.ACCESS_FINE_LOCATION'],()=>res(),()=>res())}catch(e){res()}})}
+const tmo=(p,ms,l)=>Promise.race([p,sleep(ms).then(()=>{throw new Error(l+' timed out after '+ms/1000+'s')})]);
+const call=(BT,f,...a)=>tmo(new Promise((ok,no)=>BT[f](...a,ok,no)),9000,f);
+const cl=[];let connOpen=false;
+function clog(m){cl.push(new Date().toLocaleTimeString([], {hour12:false})+'  '+m);LOGS.push('# '+m);const e=document.getElementById('cl');if(e)e.textContent=cl.join('\n')}
+function showConn(t){connOpen=true;openSheet('<h2 style="margin-top:0">'+(t||'Connecting…')+'</h2><pre id="cl" style="user-select:text"></pre><div class="row" style="margin-top:12px"><button class="btn g" data-x="copy">Copy log</button><button class="btn" data-x="close">Close</button></div>',b=>{if(b.dataset.x==='copy')copy(cl.join('\n'),'Log');else if(b.dataset.x==='close')closeSheet()},()=>{connOpen=false});const e=document.getElementById('cl');if(e)e.textContent=cl.join('\n')}
+function closeConn(){if(connOpen){connOpen=false;closeSheet()}}
+function perms(){return new Promise(res=>{const p=window.cordova&&cordova.plugins&&cordova.plugins.permissions;if(!p){clog('(no permission plugin – skipping)');return res()}
+ try{p.requestPermissions(['android.permission.BLUETOOTH_CONNECT','android.permission.BLUETOOTH_SCAN','android.permission.ACCESS_FINE_LOCATION'],r=>{clog('Permission dialog result: '+(r&&r.hasPermission));res()},e=>{clog('Permission error');res()})}catch(e){clog('Permission exception '+e.message);res()}})}
 async function classic(BT){
- await perms();
- try{await call(BT,'isEnabled')}catch(e){try{await call(BT,'enable')}catch(_){throw new Error('Please turn Bluetooth on')}}
- const list=await call(BT,'list');if(!list.length)throw new Error('No paired devices – pair the adapter in Android settings first (PIN 1234 or 0000)');
+ clog('Bluetooth plugin found');clog('Requesting Android permissions (tap Allow)…');
+ await tmo(perms(),20000,'Permission request').catch(e=>clog('! '+e.message+' – continuing'));
+ clog('Checking Bluetooth…');
+ try{await call(BT,'isEnabled');clog('Bluetooth is on')}catch(e){clog('Bluetooth off or unreadable ('+(e.message||e)+') – asking to enable');try{await call(BT,'enable')}catch(_){throw new Error('Please turn Bluetooth on')}}
+ clog('Listing paired devices…');const list=await call(BT,'list');clog('Paired devices: '+(list.map(d=>d.name+' ['+d.address+']').join(', ')||'none'));
+ if(!list.length)throw new Error('No paired devices – pair the adapter in Android Bluetooth settings first (PIN 1234 or 0000)');
  let dev=list.find(d=>d.address===CFG.last)||(list.length===1?list[0]:null);
- if(!dev)dev=await pick(list);
- toast('Connecting to '+dev.name+'…');
+ if(!dev){clog('Choose your adapter…');dev=await pick(list)}
+ clog('Connecting to '+dev.name+'…');
  let ok=false;const isC=()=>new Promise(r=>{try{BT.isConnected(()=>r(true),()=>r(false))}catch(e){r(false)}});
- for(const alt of [0,1]){try{await Promise.race([new Promise((res,rej)=>alt?BT.connect(dev.address,[],res,rej):BT.connect(dev.address,res,rej)),sleep(9000).then(()=>{throw new Error('timeout')})]);ok=true;break}catch(e){if(await isC()){ok=true;break}}}
- if(!ok)throw new Error('Could not connect to '+dev.name);
- CFG.last=dev.address;save();info('Adapter',dev.name);
+ const tries=[['connect (secure)',(a,res,rej)=>BT.connect(a,res,rej)],['connect (alt signature)',(a,res,rej)=>BT.connect(a,[],res,rej)],['connectInsecure',(a,res,rej)=>BT.connectInsecure?BT.connectInsecure(a,res,rej):rej('n/a')]];
+ for(const [n,f] of tries){clog('Trying '+n+'…');try{await tmo(new Promise((res,rej)=>f(dev.address,res,rej)),10000,n);ok=true;break}catch(e){clog('  failed: '+(e&&e.message||JSON.stringify(e)));if(await isC()){clog('  …but adapter reports connected');ok=true;break}}}
+ if(!ok)throw new Error('Could not open a connection to '+dev.name+'. Is it paired, powered, and not connected to another phone/app?');
+ clog('Connected to adapter ✓');CFG.last=dev.address;save();info('Adapter',dev.name);
  const rx=mkRx();BT.subscribe('>',d=>rx.feed(d),e=>LOGS.push('! '+e));
- return{raw:(c,to)=>rx.wait(to,()=>BT.write(c+'\r',()=>{},e=>LOGS.push('! write '+e))),close:()=>{try{BT.unsubscribe(()=>{},()=>{});BT.disconnect(()=>{},()=>{})}catch(e){}}}}
-function pick(list){return new Promise((res,rej)=>{openSheet('<h2 style="margin-top:0">Choose your OBD adapter</h2>'+list.map((d,i)=>`<div class="ecu"><div class="in"><b>${esc(d.name||'?')}</b><small>${esc(d.address)}</small></div><button class="btn s" data-i="${i}">Use</button></div>`).join(''),b=>{const i=b.dataset.i;if(i!==undefined){res(list[+i]);closeSheet()}},()=>rej(new Error('Cancelled')))})}
+ return{raw:(c,to)=>rx.wait(to,()=>BT.write(c+'\r',()=>{},e=>{LOGS.push('! write '+JSON.stringify(e));clog('! write failed '+JSON.stringify(e))})),close:()=>{try{BT.unsubscribe(()=>{},()=>{});BT.disconnect(()=>{},()=>{})}catch(e){}}}}
+function pick(list){return new Promise((res,rej)=>{openSheet('<h2 style="margin-top:0">Choose your OBD adapter</h2>'+list.map((d,i)=>`<div class="ecu"><div class="in"><b>${esc(d.name||'?')}</b><small>${esc(d.address)}</small></div><button class="btn s" data-i="${i}">Use</button></div>`).join(''),b=>{const i=b.dataset.i;if(i!==undefined){res(list[+i]);showConn()}},()=>rej(new Error('Cancelled')))})}
 async function ble(){
  const dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[0xfff0,0xffe0,0x18f0,0xae00,0xfee0,0xff00,'e7810a71-73ae-499d-8c15-faa9aef0c3f2']});
  dev.addEventListener('gattserverdisconnected',()=>{if(live){live=false;setChip()}});
@@ -256,22 +266,23 @@ async function ble(){
 function setChip(t){const c=$('#chip');c.className='chip'+(live?' ok':'');c.textContent=t||(live?(demo?'Demo · ':'Live · ')+S.hz+' pid/s':'Offline');$('#bConn').textContent=live?'Disconnect':'Connect';$('#banner').style.display=live?'none':'flex'}
 async function connect(){
  if(live){await disconnect();return}
- try{const BT=window.bluetoothClassicSerial;setChip('Connecting…');
-  if(BT)T=await classic(BT);else if(navigator.bluetooth)T=await ble();else throw new Error('Bluetooth not available here – install the APK');
-  demo=false;live=true;await initElm()}catch(e){live=false;setChip();toast(e.message||String(e))}}
+ cl.length=0;showConn();
+ try{const BT=window.bluetoothClassicSerial;setChip('Connecting…');clog(BT?'Mode: Bluetooth Classic (app)':'Mode: browser Bluetooth (BLE only)');
+  if(BT)T=await classic(BT);else if(navigator.bluetooth)T=await ble();else throw new Error('Bluetooth plugin not loaded – reinstall the APK');
+  demo=false;live=true;await initElm()}catch(e){live=false;T=null;setChip();clog('✗ '+(e.message||String(e)));showConn('Could not connect');toast(e.message||String(e))}}
 async function disconnect(){live=false;try{T&&T.close&&T.close()}catch(e){}T=null;demo=false;setChip();info('Status','Disconnected')}
 async function initElm(){
  setChip('Initialising…');S.pids=new Set();S.batch=true;S.bfail=0;S.hint=true;
- await send('ATZ',6000);for(const c of ['ATE0','ATL0','ATS0','ATH0','ATAT1','ATSP0','ATST32'])await send(c);
+ clog('Resetting adapter (ATZ)…');const z=await send('ATZ',6000);clog('Adapter says: '+z.replace(/[\r\n>]+/g,' ').trim().slice(0,60));for(const c of ['ATE0','ATL0','ATS0','ATH0','ATAT1','ATSP0','ATST32'])await send(c);
  info('Adapter',INFO.Adapter||'');info('ELM version',(await send('ATI')).replace(/[\r\n>]+/g,' ').trim());
- let r=await send('0100',15000);if(!msgBy(r,'4100')){r=await send('0100',15000)}
- if(!msgBy(r,'4100')){toast('Car did not answer – turn the ignition ON and try again');try{T.close()}catch(e){}live=false;T=null;setChip();return}
+ clog('Asking the car (0100) – ignition must be ON…');let r=await send('0100',15000);clog('Car says: '+r.replace(/[\r\n>]+/g,' ').trim().slice(0,80));if(!msgBy(r,'4100')){clog('Retrying…');r=await send('0100',15000);clog('Car says: '+r.replace(/[\r\n>]+/g,' ').trim().slice(0,80))}
+ if(!msgBy(r,'4100')){clog('✗ The adapter is reachable but the car did not answer. Turn the ignition ON (engine running is best) and try again.');showConn('Adapter OK, car silent');try{T.close()}catch(e){}live=false;T=null;setChip();return}
  const t=await send('01001',3000);S.hint=!!msgBy(t,'4100')&&!/\?/.test(t);
  info('Protocol',(await send('ATDP')).replace(/[\r\n>]+/g,' ').trim());
  for(let base=0;base<=0xE0;base+=0x20){const b=await q(hex2(base));if(!b||b.length<4)break;for(let i=0;i<32;i++)if((b[i>>3]>>(7-(i&7)))&1)S.pids.add(hex2(base+i+1));if(!(b[3]&1))break}
  info('Supported PIDs',[...S.pids].filter(p=>parseInt(p,16)%32).length+' (Mode 01)');
  const v=msgBy(await send('0902',4000),'4902');if(v){const vin=ascii(bytes(v.slice(6))).slice(-17);if(vin.length==17){info('VIN',vin);const y='ABCDEFGHJKLMNPRSTVWXY'.indexOf(vin[9]);if(y>=0)info('Model year',2010+y)}}
- live=true;setChip();toast('Connected');loop();readStatus()}
+ live=true;setChip();clog('Live ✓');closeConn();toast('Connected');loop();readStatus()}
 async function readStatus(){const b=await q('01');if(b&&b.length>=4){S.mil=!!(b[0]&128);S.dtcN=b[0]&127;S.ready=b;$('#mil').style.display=S.mil?'':'none';$('#mil').textContent='MIL '+S.dtcN}}
 async function loop(){
  const fast=['0C','0D','11','04'].filter(p=>S.pids.has(p));const rest=[...S.pids].filter(p=>!fast.includes(p)&&parseInt(p,16)%32&&p!=='01');let k=0,i=0,tk=Date.now();
@@ -352,7 +363,7 @@ setInterval(frame,250);
 /* ---------- sheets ---------- */
 let sheetCb=null,sheetClose=null;
 function openSheet(h,cb,onClose){$('#sheetBody').innerHTML=h;$('#sheet').classList.add('on');sheetCb=cb;sheetClose=onClose}
-function closeSheet(){$('#sheet').classList.remove('on');sheetClose&&sheetClose();sheetCb=sheetClose=null;sheetK=null}
+function closeSheet(){connOpen=false;$('#sheet').classList.remove('on');sheetClose&&sheetClose();sheetCb=sheetClose=null;sheetK=null}
 $('#sheet').onclick=e=>{if(e.target.id==='sheet')closeSheet();else{const b=e.target.closest('button');if(b&&sheetCb)sheetCb(b)}};
 async function copy(t,label){try{await navigator.clipboard.writeText(t);toast(label+' copied')}catch(e){openSheet('<h2 style="margin-top:0">'+esc(label)+'</h2><pre style="max-height:60vh;user-select:text">'+esc(t)+'</pre><div class="hint">Select and copy manually.</div>')}}
 
